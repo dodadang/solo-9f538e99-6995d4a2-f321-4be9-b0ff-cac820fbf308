@@ -22,7 +22,15 @@
 读量口径：ReadMeter 只统计校验过程中读取的 tar 成员"正文"字节
 （meta/manifest/payload 的内容），不含 512 字节头块与零填充；
 扫描列目录时读 meta 不计入校验读量。PhaseLedger 把读量按
-"rebuild"（目录重建页触发）与 "lookup"（查找/下载页触发）两桶累计。
+"rebuild"（目录重建页触发）、"lookup"（查找/下载页触发）与
+"decommission"（下架核对触发）三桶累计。
+
+下架（槽位腾出）规则：
+  按原规则（evaluate_diff）核验本卷可用的差异恢复点；每个点都须在
+  另一在架卷核到已核验的同一差异包和配套全量备份——两份备份各自的
+  编号与清单摘要都要一致，且须在同一卷（分散在两卷的文件不能凑成一份）。
+  缺副本或读带出错无法确认时，带卷留在架上。下架状态只记在进程内存
+  （ShelfRegistry），本次运行内有效，带段本身保持只读。
 """
 from __future__ import annotations
 
@@ -51,7 +59,7 @@ R_MISSING = "缺件"
 R_DIGEST = "摘要不符"
 R_STRUCT = "结构损坏"
 
-PHASES = ("rebuild", "lookup")
+PHASES = ("rebuild", "lookup", "decommission")
 
 
 class ReadMeter:
@@ -88,6 +96,38 @@ class PhaseLedger:
 
 
 LEDGER = PhaseLedger()
+
+
+class ShelfRegistry:
+    """在架/下架状态（进程内存，本次运行内有效；带段本身保持只读）。
+
+    下架办理分两段：核对阶段不持锁（其他卷照常查找下载，两次下架可并行
+    核对）；提交阶段持 locked() 临界区，以当时仍在架的卷为准复核后落状态，
+    因此并发争用最后副本时只有先提交的一卷能办成。
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._offline: set[str] = set()
+
+    def is_on_shelf(self, volume: str) -> bool:
+        with self._lock:
+            return volume not in self._offline
+
+    def offline_snapshot(self) -> set[str]:
+        with self._lock:
+            return set(self._offline)
+
+    def mark_offline(self, volume: str) -> None:
+        with self._lock:
+            self._offline.add(volume)
+
+    def locked(self):
+        """下架提交临界区：持锁期间在架集合不变（可重入）。"""
+        return self._lock
+
+
+SHELF = ShelfRegistry()
 
 
 def human_bytes(n: float) -> str:
@@ -368,6 +408,112 @@ def evaluate_diff(catalog: Catalog, diff_seg: Segment,
     result["baseline"] = baseline
     result["downloads"] = baseline is not None
     return result
+
+
+def diff_restore_points(catalog: Catalog,
+                        meter: ReadMeter) -> tuple[list[dict], list[dict]]:
+    """按原规则（evaluate_diff）核验本卷可用的差异恢复点。
+
+    返回 (points, rejected)：
+      points   可用恢复点 [{"key", "diff", "baseline", "alts"}]，key =
+               (差异包编号, 差异包摘要, 基线编号, 基线摘要)；卷内内容相同的
+               重复段并入同一点，段名记入 alts。
+      rejected 本卷上按原规则就不可用的差异包 [{"seg", "notes"}]，不参与
+               副本核对（这些点本来就办不了恢复）。
+    """
+    points: list[dict] = []
+    rejected: list[dict] = []
+    seen: dict[tuple, dict] = {}
+    for seg in catalog.segments:
+        if seg.kind != "diff":
+            continue
+        r = evaluate_diff(catalog, seg, meter)
+        if r["downloads"]:
+            base = r["baseline"]
+            key = (seg.backup_no, seg.digest, base.backup_no, base.digest)
+            if key in seen:
+                seen[key]["alts"].append(seg.name)
+            else:
+                pt = {"key": key, "diff": seg, "baseline": base, "alts": []}
+                seen[key] = pt
+                points.append(pt)
+        else:
+            rejected.append({"seg": seg, "notes": r["notes"]})
+    return points, rejected
+
+
+def _replica_on_volume(cat: Catalog, point: dict,
+                       meter: ReadMeter) -> tuple[str, list[str]]:
+    """在单卷上核某恢复点的副本。返回 ("ok" | "unknown" | "absent", 说明)。
+
+    规则：同一差异包（编号+清单摘要一致、已核验）与配套全量（编号+清单
+    摘要一致、已核验）必须都在这一卷上——分散在两卷的文件不能凑成一份。
+    候选段核验不通过（读带出错）时无法确认，记 "unknown"。
+    """
+    nd, dd, nb, db = point["key"]
+    cands = [s for s in cat.by_backup_no(nd) if s.kind == "diff"]
+    for s in cands:
+        if s.status == PENDING:
+            verify_segment(s, meter)
+    bad = [s for s in cands if s.status == BAD]
+    same = [s for s in cands if s.status == OK and s.digest == dd]
+    if not same:
+        if bad:
+            return "unknown", [
+                f"{cat.volume}：{nd} 号差异段 {s.name} 核验不通过"
+                f"（{s.reason}），是否为同一差异包无法确认" for s in bad]
+        return "absent", []
+    notes: list[str] = []
+    unknown = False
+    for s in same:
+        baseline, bnotes = baseline_assessment(cat, s, meter)
+        if (baseline is not None and baseline.backup_no == nb
+                and baseline.digest == db):
+            return "ok", [f"{cat.volume}：差异包 {s.name} 与配套全量 "
+                          f"{baseline.name} 均已核验，编号与清单摘要一致"]
+        fulls = [] if s.baseline_no is None else [
+            f for f in cat.by_backup_no(s.baseline_no) if f.kind == "full"]
+        bad_fulls = [f for f in fulls if f.status == BAD]
+        if bad_fulls:
+            unknown = True
+            notes.append(f"{cat.volume}：{s.name} 是同一差异包，但基线候选 "
+                         + "、".join(f.name for f in bad_fulls)
+                         + " 核验不通过，配套全量副本无法确认")
+        else:
+            detail = "；".join(bnotes) if bnotes else "基线缺席"
+            notes.append(f"{cat.volume}：{s.name} 是同一差异包，但卷内没有编号"
+                         f"与清单摘要都一致的配套全量（{detail}）")
+    return ("unknown" if unknown else "absent"), notes
+
+
+def assess_restore_points(points: list[dict], replica_cats: list[Catalog],
+                          meter: ReadMeter) -> dict:
+    """逐恢复点在候选卷（其它在架卷）上核副本。
+
+    返回 {key: {"status", "replica_vol", "notes"}}：
+      ok       某卷核到同一差异包+配套全量（replica_vol 为该卷）
+      missing  各候选卷均确认没有合格副本（缺副本）
+      unknown  没有核到副本，且有候选段读带出错，无法确认
+    """
+    results: dict[tuple, dict] = {}
+    for pt in points:
+        status = "missing"
+        replica_vol = None
+        notes: list[str] = []
+        unknown_seen = False
+        for cat in replica_cats:
+            st, vn = _replica_on_volume(cat, pt, meter)
+            if st == "ok":
+                status, replica_vol, notes = "ok", cat.volume, vn
+                break
+            if st == "unknown":
+                unknown_seen = True
+            notes.extend(vn)
+        if status != "ok" and unknown_seen:
+            status = "unknown"
+        results[pt["key"]] = {"status": status,
+                              "replica_vol": replica_vol, "notes": notes}
+    return results
 
 
 def list_volumes(root: str) -> list[dict]:

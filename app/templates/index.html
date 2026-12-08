@@ -3,15 +3,32 @@
 <div class="card">
   <h2>带卷列表</h2>
   <p class="muted">带段库：<span class="mono">{{ tapes_root }}</span>（只读挂载，段为编号的未压缩 tar 文件）。
-     选择一卷进入目录重建；可先整卷核验，也可先列待验项、按需逐段核验。</p>
+     选择一卷进入目录重建；可先整卷核验，也可先列待验项、按需逐段核验。
+     要腾出槽位时在列表选一卷办理下架：先按原规则核验该卷可用的差异恢复点，
+     逐点核对其它在架卷是否有已核验的同一差异包＋配套全量（编号与清单摘要一致，
+     且须在同一卷，分散在两卷的文件不能凑成一份）；缺副本或读带出错无法确认时，
+     带卷留在架上。下架状态仅本次运行有效，带段保持只读。</p>
   {% if volumes %}
   <table>
-    <tr><th>带卷</th><th>段数</th><th>操作</th></tr>
+    <tr><th>带卷</th><th>段数</th><th>状态</th><th>操作</th></tr>
     {% for v in volumes %}
     <tr>
       <td class="mono">{{ v.name }}</td>
       <td>{{ v.segments }}</td>
-      <td><a class="btn" href="{{ url_for('volume', vol=v.name) }}">重建目录</a></td>
+      <td>{% if v.on_shelf %}<span class="st-ok">在架</span>
+          {% else %}<span class="st-bad">已下架</span>{% endif %}</td>
+      <td>
+        {% if v.on_shelf %}
+        <a class="btn" href="{{ url_for('volume', vol=v.name) }}">重建目录</a>
+        <form class="inline" method="post"
+              action="{{ url_for('decommission', vol=v.name) }}"
+              onsubmit="return confirm('确认办理 {{ v.name }} 下架？将先核对各恢复点在其它在架卷的副本。')">
+          <button type="submit" class="subtle">办理下架</button>
+        </form>
+        {% else %}
+        <span class="muted">已下架（本次运行内有效），查找 / 下载 / 核验已停止</span>
+        {% endif %}
+      </td>
     </tr>
     {% endfor %}
   </table>

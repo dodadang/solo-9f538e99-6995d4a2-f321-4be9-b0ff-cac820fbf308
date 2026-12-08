@@ -8,6 +8,8 @@
   4. 差异包 + 全量基线都验过且编号、摘要匹配才开放下载；闸门返回 403
   5. 同号基线：两个 10 号全量段，差异包凭登记摘要各归其主；
      登记了不存在摘要的差异包得到明确原因
+  6. 下架：副本齐全可办成，旧链接 410 提示；缺副本/无法确认留架并列出
+     受影响恢复点；分散两卷不能凑；并发争用最后副本只有一卷办成
 """
 from __future__ import annotations
 
@@ -15,6 +17,7 @@ import os
 import sys
 import tarfile
 import tempfile
+import threading
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "app"))
@@ -86,7 +89,7 @@ check("断尾段的备份号仍可从 meta 读出（便于定位同号基线）"
       by_name["seg-0003.tar"].backup_no == 3)
 check("其余段均为待核验",
       all(s.status == tapelib.PENDING for n, s in by_name.items() if n != "seg-0003.tar"))
-check("扫描不产生校验读量", snap() == {"rebuild": 0, "lookup": 0}, str(snap()))
+check("扫描不产生校验读量", snap() == {"rebuild": 0, "lookup": 0, "decommission": 0}, str(snap()))
 
 print("\n-- 2. 先列待验项后按需核验：查找 2 号差异包（读量应计入查找桶） --")
 before = snap()
@@ -179,9 +182,127 @@ check("5 号差异包合格基线 seg-0003.tar", "合格基线" in html and "seg
 r = CLIENT.get("/volume/vol-a/download/seg-0005.tar")
 check("5 号差异包可下载", r.status_code == 200)
 
-print("\n-- 8. 台账清零 --")
+print("\n-- 9. 下架：副本齐全的 vol-d 办成，旧链接给出提示 --")
+before = snap()
+r = CLIENT.post("/volume/vol-d/decommission")
+html = r.get_data(as_text=True)
+check("下架 vol-d 200 且办成", r.status_code == 200 and "已下架" in html)
+check("结果页列出副本所在卷 vol-a", "有副本：vol-a" in html)
+expect = sum(body_bytes(seg("vol-d", i)) for i in range(1, 6))
+check("下架桶读量 == vol-d 五段正文（副本候选在 vol-a 均已验过，零新增）",
+      snap()["decommission"] - before["decommission"] == expect,
+      f"实际 {snap()['decommission'] - before['decommission']}，应为 {expect}")
+check("下架核对不动重建/查找两桶",
+      snap()["rebuild"] == before["rebuild"] and snap()["lookup"] == before["lookup"])
+r = CLIENT.get("/")
+check("卷列表标出 vol-d 已下架", "已下架" in r.get_data(as_text=True))
+r = CLIENT.get("/volume/vol-d")
+check("已下架卷目录重建页 410 提示", r.status_code == 410 and "已下架" in r.get_data(as_text=True))
+r = CLIENT.get("/volume/vol-d/lookup?no=2")
+check("已下架卷旧查找链接 410 提示", r.status_code == 410 and "已下架" in r.get_data(as_text=True))
+r = CLIENT.get("/volume/vol-d/download/seg-0001.tar")
+check("已下架卷旧下载链接 410 提示", r.status_code == 410 and "已下架" in r.get_data(as_text=True))
+r = CLIENT.post("/volume/vol-d/verify-all", follow_redirects=False)
+check("已下架卷核验 POST 回跳列表", r.status_code == 302)
+r = CLIENT.get("/volume/vol-a/lookup?no=2")
+check("下架后其他卷照常查找", r.status_code == 200 and "下载差异包段" in r.get_data(as_text=True))
+
+print("\n-- 10. 下架被拒：缺副本列出受影响恢复点，分散两卷不能凑 --")
+# vol-d 已下架：vol-a 的 2 号点副本在 vol-e；4 号点无副本；5 号点的差异在
+# vol-e、全量在 vol-f，分散两卷不能凑成一份
+before = snap()
+r = CLIENT.post("/volume/vol-a/decommission")
+html = r.get_data(as_text=True)
+check("vol-a 下架被拒，留在架上", r.status_code == 200 and "留在架上" in html)
+check("2 号点核到 vol-e 的副本", "有副本：vol-e" in html)
+check("4、5 号点列为缺副本", html.count("缺副本") >= 2)
+check("5 号点说明无配套全量（差异在 vol-e、全量在 vol-f，不能凑）", "配套全量" in html)
+expect = sum(body_bytes(seg("vol-e", i)) for i in range(1, 4))
+check("下架桶读量 == vol-e 三段正文（vol-f 的全量不构成候选，未被读取）",
+      snap()["decommission"] - before["decommission"] == expect,
+      f"实际 {snap()['decommission'] - before['decommission']}，应为 {expect}")
+r = CLIENT.get("/volume/vol-a")
+check("vol-a 仍在架（目录页 200）", r.status_code == 200)
+before = snap()
+r = CLIENT.post("/volume/vol-b/decommission")
+html = r.get_data(as_text=True)
+check("vol-b 下架被拒（2 号点缺副本）", "留在架上" in html and "缺副本" in html)
+check("本已不可用的差异包列为不参与核对", "不参与副本核对" in html and "seg-0007.tar" in html)
+check("vol-b 各段与候选均已验过，本次零新增读量", snap() == before, str(snap()))
+
+print("\n-- 11. 读带出错无法确认：说明原因并保留原状态 --")
+# vol-h：20 全量 + 21 差异（合格）；vol-i：20 全量副本合格、21 差异副本摘要不符
+vh = os.path.join(TMP, "vol-h")
+os.makedirs(vh)
+h20 = make_fixtures.build_segment(os.path.join(vh, "seg-0001.tar"), 20, "full",
+                                  {"db/base.sql": make_fixtures.content("h20-base", 2048)})
+make_fixtures.build_segment(os.path.join(vh, "seg-0002.tar"), 21, "diff",
+                            {"db/delta-0021.sql": make_fixtures.content("h21-delta", 1024)},
+                            baseline_no=20, baseline_sha256=h20)
+vi = os.path.join(TMP, "vol-i")
+os.makedirs(vi)
+make_fixtures.build_segment(os.path.join(vi, "seg-0001.tar"), 20, "full",
+                            {"db/base.sql": make_fixtures.content("h20-base", 2048)})
+make_fixtures.build_segment(os.path.join(vi, "seg-0002.tar"), 21, "diff",
+                            {"db/delta-0021.sql": make_fixtures.content("h21-delta", 1024)},
+                            baseline_no=20, baseline_sha256=h20, corrupt="digest")
+before = snap()
+r = CLIENT.post("/volume/vol-h/decommission")
+html = r.get_data(as_text=True)
+check("vol-h 下架被拒，留在架上", "留在架上" in html)
+check("21 号点标为无法确认", "无法确认" in html)
+check("说明原因：vol-i 的 seg-0002.tar 摘要不符", "seg-0002.tar" in html and "摘要不符" in html)
+expect = (body_bytes(seg("vol-h", 1)) + body_bytes(seg("vol-h", 2))
+          + body_bytes(seg("vol-i", 2)))
+check("下架桶读量 == vol-h 两段 + vol-i 故障差异段正文",
+      snap()["decommission"] - before["decommission"] == expect,
+      f"实际 {snap()['decommission'] - before['decommission']}，应为 {expect}")
+r = CLIENT.get("/volume/vol-h")
+check("vol-h 仍在架", r.status_code == 200)
+r = CLIENT.get("/volume/vol-h/lookup?no=21")
+check("vol-h 的 21 号恢复点照常可办", "下载差异包段" in r.get_data(as_text=True))
+
+print("\n-- 12. 并发争用最后副本：互为唯一副本的两卷同时下架 --")
+# vol-j 与 vol-k 内容逐字节一致（30 全量 + 31 差异），是彼此唯一的副本
+for v in ("vol-j", "vol-k"):
+    vd = os.path.join(TMP, v)
+    os.makedirs(vd)
+    j30 = make_fixtures.build_segment(os.path.join(vd, "seg-0001.tar"), 30, "full",
+                                      {"db/base.sql": make_fixtures.content("j30-base", 2048)})
+    make_fixtures.build_segment(os.path.join(vd, "seg-0002.tar"), 31, "diff",
+                                {"db/delta-0031.sql": make_fixtures.content("j31-delta", 1024)},
+                                baseline_no=30, baseline_sha256=j30)
+barrier = threading.Barrier(2)
+race: dict[str, str] = {}
+
+
+def decommission_worker(vol: str) -> None:
+    c = web.app.test_client()
+    barrier.wait(timeout=10)
+    race[vol] = c.post(f"/volume/{vol}/decommission").get_data(as_text=True)
+
+
+threads = [threading.Thread(target=decommission_worker, args=(v,)) for v in ("vol-j", "vol-k")]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join(timeout=60)
+check("两个并发下架都返回结果", len(race) == 2)
+offline = [v for v in ("vol-j", "vol-k") if not web.SHELF.is_on_shelf(v)]
+check("并发争用最后副本：恰好一卷办成下架", len(offline) == 1, f"下架={offline}")
+if len(offline) == 1:
+    winner, loser = offline[0], ("vol-j" if offline[0] == "vol-k" else "vol-k")
+    check("办成的一卷结果显示已下架", "已下架" in race[winner])
+    check("未办成的一卷留在架上并列出缺副本",
+          "留在架上" in race[loser] and "缺副本" in race[loser])
+    r = CLIENT.get(f"/volume/{loser}")
+    check("未办成的一卷仍在架可访问", r.status_code == 200)
+    r = CLIENT.get(f"/volume/{winner}")
+    check("办成的一卷旧链接 410 提示", r.status_code == 410)
+
+print("\n-- 13. 台账清零（含下架桶） --")
 CLIENT.post("/reset-reads")
-check("清零后两桶归零", snap() == {"rebuild": 0, "lookup": 0})
+check("清零后三桶归零", snap() == {"rebuild": 0, "lookup": 0, "decommission": 0})
 
 print(f"\n== 结果: {'全部通过' if not FAILS else f'{len(FAILS)} 项失败: {FAILS}'} ==")
 sys.exit(1 if FAILS else 0)

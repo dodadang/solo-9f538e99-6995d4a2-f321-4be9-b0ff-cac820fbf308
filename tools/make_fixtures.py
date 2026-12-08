@@ -1,9 +1,15 @@
-"""生成模拟带段：编号的未压缩 tar 文件，组成三卷。
+"""生成模拟带段：编号的未压缩 tar 文件，组成六卷。
 
   vol-a  规范卷：全量 + 差异，全部合格
   vol-b  故障卷：断尾（结束块不全）、缺件、摘要不符、基线缺失/非全量/同号自身
   vol-c  同号基线卷：两个 10 号全量段（内容不同），差异包凭登记的摘要区分；
           另有登记了不存在摘要的差异包（无合格基线）
+  vol-d  归档副本卷：vol-a 全部恢复点的异地副本（正文逐字节一致，摘要相同），
+          与 vol-a 互为最后副本
+  vol-e  部分副本卷：vol-a 的 1 号全量、2 号差异、5 号差异（缺 3 号全量，
+          故 5 号差异在本卷按原规则不可用）
+  vol-f  单段卷：vol-a 的 3 号全量副本——与 vol-e 的 5 号差异分散在两卷，
+          下架核对时不能凑成一份
 
 用法：python3 make_fixtures.py [输出目录]   （默认 ../tapes，目录非空则拒绝，--force 覆盖）
 """
@@ -94,25 +100,39 @@ def seg_name(seq: int) -> str:
     return f"seg-{seq:04d}.tar"
 
 
+def build_vol_a_layout(d: str, label_suffix: str = "") -> tuple[str, str]:
+    """vol-a 布局：1 全量、2 差异、3 全量、4/5 差异（正文种子固定，副本摘要一致）。
+
+    返回 (1 号全量摘要, 3 号全量摘要)。
+    """
+    d1 = build_segment(os.path.join(d, seg_name(1)), 1, "full",
+                       {"db/base.sql": content("a1-base", 4096),
+                        "db/config.ini": content("a1-conf", 640)},
+                       label="full-1" + label_suffix)
+    build_segment(os.path.join(d, seg_name(2)), 2, "diff",
+                  {"db/delta-0002.sql": content("a2-delta", 1536)},
+                  baseline_no=1, baseline_sha256=d1,
+                  label="diff-2" + label_suffix)
+    d3 = build_segment(os.path.join(d, seg_name(3)), 3, "full",
+                       {"db/base.sql": content("a3-base", 5120)},
+                       label="full-3" + label_suffix)
+    build_segment(os.path.join(d, seg_name(4)), 4, "diff",
+                  {"db/delta-0004.sql": content("a4-delta", 1024)},
+                  baseline_no=3, baseline_sha256=d3,
+                  label="diff-4" + label_suffix)
+    build_segment(os.path.join(d, seg_name(5)), 5, "diff",
+                  {"db/delta-0005.sql": content("a5-delta", 2048),
+                   "db/readme.txt": content("a5-note", 300)},
+                  baseline_no=3, baseline_sha256=d3,
+                  label="diff-5" + label_suffix)
+    return d1, d3
+
+
 def build_all(root: str) -> None:
     # ---------- vol-a：规范卷 ----------
     va = os.path.join(root, "vol-a")
     os.makedirs(va)
-    d1 = build_segment(os.path.join(va, seg_name(1)), 1, "full",
-                       {"db/base.sql": content("a1-base", 4096),
-                        "db/config.ini": content("a1-conf", 640)})
-    build_segment(os.path.join(va, seg_name(2)), 2, "diff",
-                  {"db/delta-0002.sql": content("a2-delta", 1536)},
-                  baseline_no=1, baseline_sha256=d1)
-    d3 = build_segment(os.path.join(va, seg_name(3)), 3, "full",
-                       {"db/base.sql": content("a3-base", 5120)})
-    build_segment(os.path.join(va, seg_name(4)), 4, "diff",
-                  {"db/delta-0004.sql": content("a4-delta", 1024)},
-                  baseline_no=3, baseline_sha256=d3)
-    build_segment(os.path.join(va, seg_name(5)), 5, "diff",
-                  {"db/delta-0005.sql": content("a5-delta", 2048),
-                   "db/readme.txt": content("a5-note", 300)},
-                  baseline_no=3, baseline_sha256=d3)
+    d1, d3 = build_vol_a_layout(va)
 
     # ---------- vol-b：故障卷 ----------
     vb = os.path.join(root, "vol-b")
@@ -166,6 +186,34 @@ def build_all(root: str) -> None:
     build_segment(os.path.join(vc, seg_name(5)), 13, "diff",
                   {"db/delta-0013.sql": content("c13-delta", 1536)},
                   baseline_no=10, baseline_sha256=da)   # 应命中 A（seg-0001）
+
+    # ---------- vol-d：归档副本卷（vol-a 全部恢复点的异地副本） ----------
+    vd = os.path.join(root, "vol-d")
+    os.makedirs(vd)
+    build_vol_a_layout(vd, label_suffix="-归档副本")  # 摘要与 vol-a 一致
+
+    # ---------- vol-e：部分副本卷（缺 3 号全量） ----------
+    ve = os.path.join(root, "vol-e")
+    os.makedirs(ve)
+    build_segment(os.path.join(ve, seg_name(1)), 1, "full",
+                  {"db/base.sql": content("a1-base", 4096),
+                   "db/config.ini": content("a1-conf", 640)},
+                  label="full-1-副本")
+    build_segment(os.path.join(ve, seg_name(2)), 2, "diff",
+                  {"db/delta-0002.sql": content("a2-delta", 1536)},
+                  baseline_no=1, baseline_sha256=d1, label="diff-2-副本")
+    # 5 号差异的副本：本卷没有 3 号全量，按原规则在本卷不可用
+    build_segment(os.path.join(ve, seg_name(3)), 5, "diff",
+                  {"db/delta-0005.sql": content("a5-delta", 2048),
+                   "db/readme.txt": content("a5-note", 300)},
+                  baseline_no=3, baseline_sha256=d3, label="diff-5-副本")
+
+    # ---------- vol-f：单段卷（3 号全量副本，与 vol-e 的 5 号差异分散两卷） ----------
+    vf = os.path.join(root, "vol-f")
+    os.makedirs(vf)
+    build_segment(os.path.join(vf, seg_name(1)), 3, "full",
+                  {"db/base.sql": content("a3-base", 5120)},
+                  label="full-3-副本")
 
 
 def main() -> None:

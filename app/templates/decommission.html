@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+{% block title %}下架核对 · {{ vol }}{% endblock %}
+{% block content %}
+{% if success %}
+<div class="card ok">
+  <h2>带卷 {{ vol }} 已下架</h2>
+  <p>全部 {{ points|length }} 个可用差异恢复点均在其它在架卷核到已核验副本
+     （同一差异包＋配套全量，编号与清单摘要一致，且在同一卷），槽位已腾出。
+     下架状态本次运行内有效，带段保持只读。</p>
+</div>
+{% else %}
+<div class="card bad">
+  <h2>带卷 {{ vol }} 留在架上</h2>
+  <p>有恢复点未能在其它在架卷核到合格副本（缺副本或读带出错无法确认），
+     下架未办成，带卷保留在架、状态未变。</p>
+</div>
+{% endif %}
+
+<div class="card">
+  <h3>恢复点副本核对明细（以办成时仍在架的卷为准）</h3>
+  {% if points %}
+  <table>
+    <tr><th>差异恢复点</th><th>配套全量</th><th>核对结果</th><th>说明</th></tr>
+    {% for pt in points %}
+    {% set r = results[pt.key] %}
+    <tr>
+      <td class="mono">{{ pt.diff.name }}（{{ pt.key[0] }} 号 · {{ pt.key[1][:12] }}…）
+        {% if pt.alts %}<br><span class="muted">卷内重复段：{{ pt.alts|join("、") }}</span>{% endif %}
+      </td>
+      <td class="mono">{{ pt.baseline.name }}（{{ pt.key[2] }} 号 · {{ pt.key[3][:12] }}…）</td>
+      <td>
+        {% if r.status == "ok" %}<span class="st-ok">有副本：{{ r.replica_vol }}</span>
+        {% elif r.status == "unknown" %}<span class="st-bad">无法确认</span>
+        {% else %}<span class="st-bad">缺副本</span>{% endif %}
+      </td>
+      <td>
+        {% if r.notes %}
+        <ul class="notes">
+          {% for n in r.notes %}<li>{{ n }}</li>{% endfor %}
+        </ul>
+        {% else %}<span class="muted">其它在架卷均无此恢复点的合格副本</span>{% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+  </table>
+  {% else %}
+  <p class="muted">本卷没有可用的差异恢复点（无差异包或差异包按原规则均不可用），无需核对副本。</p>
+  {% endif %}
+  <p class="muted">本次核对正文读量 {{ meter.body_bytes }} B（已计入页首“下架”桶）。</p>
+</div>
+
+{% if rejected %}
+<div class="card">
+  <h3>本卷上本已不可用的差异包（按原规则即不可恢复，不参与副本核对）</h3>
+  <ul class="notes">
+    {% for r in rejected %}
+    <li><span class="mono">{{ r.seg.name }}</span>（{{ r.seg.backup_no }} 号）：
+        {{ r.notes|join("；") }}</li>
+    {% endfor %}
+  </ul>
+</div>
+{% endif %}
+
+<p><a class="btn subtle" href="{{ url_for('index') }}">返回带卷列表</a></p>
+{% endblock %}

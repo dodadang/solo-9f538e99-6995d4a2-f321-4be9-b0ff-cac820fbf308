@@ -54,7 +54,7 @@
   </nav>
   <div class="reads">
     校验正文读量（不含 tar 头块与填充）：
-    重建 <b>{{ reads.rebuild }}</b> ｜ 查找 <b>{{ reads.lookup }}</b>
+    重建 <b>{{ reads.rebuild }}</b> ｜ 查找 <b>{{ reads.lookup }}</b> ｜ 下架 <b>{{ reads.decommission }}</b>
     <form method="post" action="{{ url_for('reset_reads') }}">
       <button type="submit" class="subtle">清零</button>
     </form>

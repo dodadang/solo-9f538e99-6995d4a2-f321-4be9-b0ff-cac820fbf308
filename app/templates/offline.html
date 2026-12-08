@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% block title %}已下架 · {{ vol }}{% endblock %}
+{% block content %}
+<div class="card bad">
+  <h2>带卷 {{ vol }} 已下架</h2>
+  <p>该卷已在本次运行内办理下架，槽位视为已腾出：目录重建、查找、下载、核验均已停止。</p>
+  <p class="muted">带段文件保持只读、未做改动；下架状态仅在本次运行内有效，
+     重启服务后该卷自动回到在架状态。</p>
+  <p><a class="btn subtle" href="{{ url_for('index') }}">返回带卷列表</a></p>
+</div>
+{% endblock %}
